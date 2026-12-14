@@ -8,6 +8,7 @@ import secrets
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Dict, List, Optional
+from urllib.parse import quote_plus, unquote_plus
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
@@ -18,7 +19,22 @@ from pymongo import MongoClient, ASCENDING
 
 load_dotenv()
 
-MONGODB_URI = os.getenv("MONGODB_URI", "mongodb://localhost:27017")
+def normalize_mongo_uri(raw_uri: str) -> str:
+    uri = raw_uri.strip()
+    for scheme in ("mongodb+srv://", "mongodb://"):
+        if uri.startswith(scheme):
+            rest = uri[len(scheme):]
+            if "@" in rest and ":" in rest.rsplit("@", 1)[0]:
+                creds, host_part = rest.rsplit("@", 1)
+                user, pwd = creds.split(":", 1)
+                escaped_user = quote_plus(unquote_plus(user))
+                escaped_pwd = quote_plus(unquote_plus(pwd))
+                return f"{scheme}{escaped_user}:{escaped_pwd}@{host_part}"
+            break
+    return uri
+
+
+MONGODB_URI = normalize_mongo_uri(os.getenv("MONGODB_URI", "mongodb://localhost:27017"))
 MONGODB_DB_NAME = os.getenv("MONGODB_DB_NAME", "attendify")
 
 client: Optional[MongoClient] = None
@@ -169,6 +185,11 @@ class CalibrateClassroomRequest(BaseModel):
 
 
 # --- Health ---
+
+@app.api_route("/", methods=["GET", "HEAD"])
+def root():
+    return {"status": "ok", "service": "Attendify API"}
+
 
 @app.get("/health")
 def health():
