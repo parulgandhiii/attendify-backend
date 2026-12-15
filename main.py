@@ -4,9 +4,10 @@ import hmac
 import io
 import math
 import os
+import re
 import secrets
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 from urllib.parse import quote_plus, unquote_plus
 
@@ -16,6 +17,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from pymongo import MongoClient, ASCENDING
+try:
+    import certifi
+except ImportError:
+    certifi = None
 
 load_dotenv()
 
@@ -37,6 +42,16 @@ def normalize_mongo_uri(raw_uri: str) -> str:
 MONGODB_URI = normalize_mongo_uri(os.getenv("MONGODB_URI", "mongodb://localhost:27017"))
 MONGODB_DB_NAME = os.getenv("MONGODB_DB_NAME", "attendify")
 
+try:
+    from zoneinfo import ZoneInfo
+    APP_TZ = ZoneInfo(os.getenv("APP_TIMEZONE", "Asia/Kolkata"))
+except Exception:
+    APP_TZ = timezone(timedelta(hours=5, minutes=30))
+
+
+def local_now() -> datetime:
+    return datetime.now(APP_TZ)
+
 client: Optional[MongoClient] = None
 db = None
 
@@ -44,7 +59,10 @@ db = None
 def get_db():
     global client, db
     if db is None:
-        client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=10000)
+        kwargs = {"serverSelectionTimeoutMS": 10000}
+        if certifi is not None and (MONGODB_URI.startswith("mongodb+srv://") or "tls=true" in MONGODB_URI.lower() or "ssl=true" in MONGODB_URI.lower()):
+            kwargs["tlsCAFile"] = certifi.where()
+        client = MongoClient(MONGODB_URI, **kwargs)
         db = client[MONGODB_DB_NAME]
     return db
 
@@ -56,6 +74,7 @@ def ensure_indexes_and_classrooms():
     database.sessions.create_index([("sessionId", ASCENDING)], unique=True)
     database.classrooms.create_index([("roomId", ASCENDING)], unique=True)
     database.semester_reports.create_index([("courseId", ASCENDING)], unique=True)
+    database.attendance_records.create_index([("sessionId", ASCENDING), ("deviceId", ASCENDING)])
 
     if database.classrooms.count_documents({}) == 0:
         database.classrooms.insert_many([
@@ -157,6 +176,15 @@ class CreateCourseRequest(BaseModel):
     facultyId: str
     facultyName: str
     defaultRoom: str = "Room 204"
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+
+
+class CreateClassroomRequest(BaseModel):
+    roomName: str
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    radiusMeters: float = 25.0
 
 
 class EnrollRequest(BaseModel):
@@ -167,6 +195,7 @@ class EnrollRequest(BaseModel):
 class StartSessionRequest(BaseModel):
     courseId: str
     roomName: Optional[str] = None
+    hourSlot: int = 1
     centerLatitude: Optional[float] = None
     centerLongitude: Optional[float] = None
 
@@ -176,6 +205,7 @@ class MarkAttendanceRequest(BaseModel):
     latitude: Optional[float] = None
     longitude: Optional[float] = None
     isMockLocation: bool = False
+    deviceId: Optional[str] = None
 
 
 class CalibrateClassroomRequest(BaseModel):
@@ -320,6 +350,51 @@ def find_available_courses(
     return list(database.courses.find(query, {"_id": 0}))
 
 
+def ensure_classroom_exists(
+    database,
+    room_name: str,
+    latitude: Optional[float] = None,
+    longitude: Optional[float] = None,
+    radius_meters: float = 25.0,
+) -> Optional[dict]:
+    cleaned = room_name.strip()
+    if not cleaned:
+        return None
+
+    existing = database.classrooms.find_one(
+        {"roomName": {"$regex": f"^{re.escape(cleaned)}$", "$options": "i"}},
+        {"_id": 0},
+    )
+    if existing:
+        return existing
+
+    room_id = re.sub(r"[^A-Z0-9]+", "_", cleaned.upper()).strip("_")
+    if not room_id:
+        room_id = f"ROOM_{secrets.token_hex(3).upper()}"
+
+    existing_by_id = database.classrooms.find_one({"roomId": room_id}, {"_id": 0})
+    if existing_by_id:
+        return existing_by_id
+
+    if latitude is not None and longitude is not None:
+        lat, lon = float(latitude), float(longitude)
+    else:
+        fallback = database.classrooms.find_one({}, {"_id": 0})
+        lat = float(fallback["latitude"]) if fallback else 28.613939
+        lon = float(fallback["longitude"]) if fallback else 77.209021
+
+    doc = {
+        "roomId": room_id,
+        "roomName": cleaned,
+        "latitude": lat,
+        "longitude": lon,
+        "radiusMeters": float(radius_meters),
+    }
+    database.classrooms.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+
 @app.post("/courses")
 def create_course(req: CreateCourseRequest):
     database = get_db()
@@ -330,6 +405,9 @@ def create_course(req: CreateCourseRequest):
     if database.courses.find_one({"courseId": cid}):
         raise HTTPException(status_code=409, detail=f"Course '{cid}' already exists.")
 
+    room_name = req.defaultRoom.strip() or "Room 204"
+    ensure_classroom_exists(database, room_name, req.latitude, req.longitude)
+
     doc = {
         "courseId": cid,
         "courseName": req.courseName.strip(),
@@ -337,7 +415,7 @@ def create_course(req: CreateCourseRequest):
         "year": req.year,
         "facultyId": fid,
         "facultyName": req.facultyName.strip(),
-        "defaultRoom": req.defaultRoom.strip() or "Room 204",
+        "defaultRoom": room_name,
         "enrolledStudentUids": [],
         "schedule": [],
     }
@@ -345,6 +423,25 @@ def create_course(req: CreateCourseRequest):
     database.users.update_one({"uid": fid}, {"$addToSet": {"enrolledCourseIds": cid}})
     doc.pop("_id", None)
     return doc
+
+
+@app.delete("/courses/{course_id}")
+def delete_course(course_id: str, facultyId: Optional[str] = Query(None)):
+    database = get_db()
+    cid = course_id.strip().upper()
+    course = database.courses.find_one({"courseId": cid})
+    if not course:
+        raise HTTPException(status_code=404, detail=f"Course '{cid}' not found.")
+
+    if facultyId and course.get("facultyId", "").upper() != facultyId.strip().upper():
+        raise HTTPException(status_code=403, detail="You can only remove your own classes.")
+
+    database.courses.delete_one({"courseId": cid})
+    database.users.update_many({}, {"$pull": {"enrolledCourseIds": cid}})
+    database.sessions.delete_many({"courseId": cid})
+    database.attendance_records.delete_many({"courseId": cid})
+    database.semester_reports.delete_many({"courseId": cid})
+    return {"status": "deleted", "courseId": cid}
 
 
 @app.post("/courses/{course_id}/enroll")
@@ -404,24 +501,40 @@ def remove_student(course_id: str, student_uid: str):
 def start_session(req: StartSessionRequest):
     database = get_db()
     cid = req.courseId.strip().upper()
+    hour_slot = int(req.hourSlot)
+    if hour_slot < 1 or hour_slot > 6:
+        raise HTTPException(status_code=400, detail="Hour slot must be between 1 and 6.")
+
     course = database.courses.find_one({"courseId": cid})
     if not course:
         raise HTTPException(status_code=404, detail=f"Course '{cid}' not found.")
 
-    existing_active = database.sessions.find_one({"courseId": cid, "status": "ACTIVE"}, {"_id": 0})
+    existing_active = database.sessions.find_one(
+        {"courseId": cid, "status": "ACTIVE", "hourSlot": hour_slot},
+        {"_id": 0},
+    )
     if existing_active:
         return existing_active
+    if hour_slot == 1:
+        legacy_active = database.sessions.find_one(
+            {"courseId": cid, "status": "ACTIVE", "hourSlot": {"$exists": False}},
+            {"_id": 0},
+        )
+        if legacy_active:
+            legacy_active["hourSlot"] = 1
+            database.sessions.update_one({"sessionId": legacy_active["sessionId"]}, {"$set": {"hourSlot": 1}})
+            return legacy_active
 
-    room_name = req.roomName or course.get("defaultRoom", "Room 204")
-    classroom = database.classrooms.find_one({"roomName": {"$regex": f"^{room_name}$", "$options": "i"}})
+    room_name = (req.roomName or course.get("defaultRoom", "Room 204")).strip() or "Room 204"
+    classroom = ensure_classroom_exists(database, room_name, req.centerLatitude, req.centerLongitude)
     if not classroom:
-        classroom = database.classrooms.find_one({}) or {"latitude": 28.613939, "longitude": 77.209021, "radiusMeters": 25.0}
+        classroom = {"latitude": 28.613939, "longitude": 77.209021, "radiusMeters": 25.0}
 
     center_lat = req.centerLatitude if req.centerLatitude is not None else classroom["latitude"]
     center_lon = req.centerLongitude if req.centerLongitude is not None else classroom["longitude"]
     radius = float(classroom.get("radiusMeters", 25.0))
 
-    now = datetime.now()
+    now = local_now()
     session_id = f"SESS_{secrets.randbelow(9000) + 1000}"
     while database.sessions.find_one({"sessionId": session_id}):
         session_id = f"SESS_{secrets.randbelow(9000) + 1000}"
@@ -436,6 +549,7 @@ def start_session(req: StartSessionRequest):
         "facultyName": course["facultyName"],
         "date": now.strftime("%Y-%m-%d"),
         "startedAtTime": now.strftime("%I:%M %p"),
+        "hourSlot": hour_slot,
         "room": room_name,
         "status": "ACTIVE",
         "enrolledStudentUids": course.get("enrolledStudentUids", []),
@@ -458,14 +572,24 @@ def get_active_sessions_for_student(student_uid: str):
     course_ids = [c["courseId"] for c in courses]
     if not course_ids:
         return []
-    return list(database.sessions.find({"courseId": {"$in": course_ids}, "status": "ACTIVE"}, {"_id": 0}))
+    sessions = list(database.sessions.find({"courseId": {"$in": course_ids}, "status": "ACTIVE"}, {"_id": 0}))
+    for s in sessions:
+        if not s.get("hourSlot"):
+            s["hourSlot"] = 1
+    sessions.sort(key=lambda s: (s.get("date", ""), int(s.get("hourSlot", 1))), reverse=True)
+    return sessions
 
 
 @app.get("/sessions/faculty/{faculty_id}")
 def get_sessions_for_faculty(faculty_id: str):
     database = get_db()
     fid = faculty_id.strip().upper()
-    return list(database.sessions.find({"facultyId": fid}, {"_id": 0}).sort("date", -1))
+    sessions = list(database.sessions.find({"facultyId": fid}, {"_id": 0}).sort("date", -1))
+    for s in sessions:
+        if not s.get("hourSlot"):
+            s["hourSlot"] = 1
+    sessions.sort(key=lambda s: (s.get("date", ""), int(s.get("hourSlot", 1))), reverse=True)
+    return sessions
 
 
 @app.get("/sessions/{session_id}/records")
@@ -493,7 +617,47 @@ def mark_attendance(session_id: str, req: MarkAttendanceRequest):
 
     student = database.users.find_one({"uid": suid})
     student_name = student["name"] if student else f"Student ({suid})"
-    now_str = datetime.now().strftime("%I:%M %p")
+    now_str = local_now().strftime("%I:%M %p")
+    hour_slot = int(session.get("hourSlot", 1))
+    device_id = (req.deviceId or "").strip()
+
+    if not device_id:
+        raise HTTPException(status_code=400, detail="Device verification ID is required to mark attendance.")
+
+    # One Student per Device per Session lock: block if this device already marked a different student present
+    other_device_record = database.attendance_records.find_one(
+        {
+            "sessionId": session_id,
+            "deviceId": device_id,
+            "status": "VERIFIED",
+            "mark": "P",
+            "studentUid": {"$ne": suid},
+        },
+        {"_id": 0},
+    )
+    if other_device_record:
+        reason = (
+            f"Proxy blocked: This device already marked attendance for "
+            f"{other_device_record['studentUid']} in this session. Only 1 student per device is allowed."
+        )
+        rejected_doc = {
+            "recordId": f"rej_{secrets.token_hex(4)}",
+            "studentUid": suid,
+            "studentName": student_name,
+            "sessionId": session_id,
+            "courseId": session["courseId"],
+            "courseName": session["courseName"],
+            "date": session["date"],
+            "hourSlot": hour_slot,
+            "timestamp": now_str,
+            "mark": "A",
+            "status": "REJECTED",
+            "distanceMeters": 0.0,
+            "deviceId": device_id,
+            "failureReason": reason,
+        }
+        database.attendance_records.insert_one(rejected_doc)
+        raise HTTPException(status_code=403, detail=reason)
 
     if req.latitude is None or req.longitude is None:
         raise HTTPException(status_code=400, detail="GPS location is required to verify 25-meter classroom radius.")
@@ -507,10 +671,12 @@ def mark_attendance(session_id: str, req: MarkAttendanceRequest):
             "courseId": session["courseId"],
             "courseName": session["courseName"],
             "date": session["date"],
+            "hourSlot": hour_slot,
             "timestamp": now_str,
             "mark": "A",
             "status": "REJECTED",
             "distanceMeters": 0.0,
+            "deviceId": device_id,
             "failureReason": "Proxy blocked: Mock GPS location provider detected.",
         }
         database.attendance_records.insert_one(rejected_doc)
@@ -534,10 +700,12 @@ def mark_attendance(session_id: str, req: MarkAttendanceRequest):
             "courseId": session["courseId"],
             "courseName": session["courseName"],
             "date": session["date"],
+            "hourSlot": hour_slot,
             "timestamp": now_str,
             "mark": "A",
             "status": "REJECTED",
             "distanceMeters": round(distance, 2),
+            "deviceId": device_id,
             "failureReason": reason,
         }
         database.attendance_records.insert_one(rejected_doc)
@@ -551,10 +719,12 @@ def mark_attendance(session_id: str, req: MarkAttendanceRequest):
         "courseId": session["courseId"],
         "courseName": session["courseName"],
         "date": session["date"],
+        "hourSlot": hour_slot,
         "timestamp": now_str,
         "mark": "P",
         "status": "VERIFIED",
         "distanceMeters": round(distance, 2),
+        "deviceId": device_id,
         "failureReason": None,
     }
     database.attendance_records.insert_one(verified_doc)
@@ -591,7 +761,8 @@ def close_session_and_update_excel(session_id: str):
         if r.get("status") == "VERIFIED" and r.get("mark") == "P"
     }
 
-    now_str = datetime.now().strftime("%I:%M %p")
+    now_str = local_now().strftime("%I:%M %p")
+    hour_slot = int(session.get("hourSlot", 1))
     enrolled_uids = sorted(set([u.upper() for u in course.get("enrolledStudentUids", [])] + list(present_uids)))
 
     for uid in enrolled_uids:
@@ -609,6 +780,7 @@ def close_session_and_update_excel(session_id: str):
                     "courseId": cid,
                     "courseName": course["courseName"],
                     "date": session["date"],
+                    "hourSlot": hour_slot,
                     "timestamp": now_str,
                     "mark": "A",
                     "status": "VERIFIED",
@@ -618,12 +790,26 @@ def close_session_and_update_excel(session_id: str):
 
     database.sessions.update_one({"sessionId": session_id}, {"$set": {"status": "COMPLETED"}})
 
-    # Rebuild the SINGLE master semester report for this course across all completed dates
+    # Rebuild the SINGLE master semester report for this course across all completed hour-wise sessions
     completed_sessions = list(database.sessions.find({"courseId": cid, "status": "COMPLETED"}))
-    all_dates = sorted({s["date"] for s in completed_sessions})
+    completed_sessions.sort(key=lambda s: (s.get("date", ""), int(s.get("hourSlot", 1)), s.get("startedAtTime", ""), s.get("sessionId", "")))
+
+    seen_labels: Dict[str, int] = {}
+    session_columns = []
+    for s in completed_sessions:
+        base_label = f"{s['date']} (H{int(s.get('hourSlot', 1))})"
+        seen_labels[base_label] = seen_labels.get(base_label, 0) + 1
+        col_label = base_label if seen_labels[base_label] == 1 else f"{base_label} #{seen_labels[base_label]}"
+        session_columns.append((col_label, s["sessionId"], s["date"]))
+
+    all_dates = [col[0] for col in session_columns]
 
     all_course_records = list(database.attendance_records.find({"courseId": cid, "status": "VERIFIED"}))
-    present_pairs = {(r["studentUid"].upper(), r["date"]) for r in all_course_records if r.get("mark") == "P"}
+    present_by_session = {
+        (r["studentUid"].upper(), r["sessionId"])
+        for r in all_course_records
+        if r.get("mark") == "P" and r.get("sessionId")
+    }
     all_uids = sorted(set(enrolled_uids + [r["studentUid"].upper() for r in all_course_records]))
 
     rows = []
@@ -632,22 +818,22 @@ def close_session_and_update_excel(session_id: str):
         rec_name = next((r["studentName"] for r in all_course_records if r["studentUid"].upper() == uid), None)
         marks_by_date: Dict[str, str] = {}
         p_count = 0
-        for d in all_dates:
-            mark = "P" if (uid, d) in present_pairs else "A"
+        for col_label, sid, _ in session_columns:
+            mark = "P" if (uid, sid) in present_by_session else "A"
             if mark == "P":
                 p_count += 1
-            marks_by_date[d] = mark
+            marks_by_date[col_label] = mark
         rows.append({
             "studentUid": uid,
             "studentName": user_doc["name"] if user_doc else (rec_name or f"Student ({uid})"),
             "marksByDate": marks_by_date,
             "totalPresent": p_count,
-            "totalClasses": len(all_dates),
+            "totalClasses": len(session_columns),
         })
 
     safe_course = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in cid)
     file_name = f"Attendance_{safe_course}_Semester.csv"
-    last_updated = all_dates[-1] if all_dates else session["date"]
+    last_updated = session_columns[-1][2] if session_columns else session["date"]
 
     report_doc = {
         "reportId": f"SEM_REP_{cid}",
@@ -728,15 +914,18 @@ def get_student_summary(student_uid: str):
     for course in courses:
         cid = course["courseId"]
         c_sessions = [s for s in completed_sessions if s["courseId"] == cid]
+        session_by_id = {s["sessionId"]: s for s in c_sessions}
         c_records = [r for r in records if r["courseId"] == cid]
+        c_records.sort(key=lambda r: (r.get("date", ""), int(r.get("hourSlot", session_by_id.get(r.get("sessionId"), {}).get("hourSlot", 1)))))
         total_held = max(len(c_sessions), len(c_records))
         attended = sum(1 for r in c_records if r.get("mark") == "P")
         calendar = [
             {
                 "date": r["date"],
+                "hourSlot": int(r.get("hourSlot", session_by_id.get(r.get("sessionId"), {}).get("hourSlot", 1))),
                 "isPresent": r.get("mark") == "P",
                 "time": r.get("timestamp"),
-                "room": course.get("defaultRoom", "Room 204"),
+                "room": session_by_id.get(r.get("sessionId"), {}).get("room", course.get("defaultRoom", "Room 204")),
             }
             for r in c_records
         ]
@@ -760,6 +949,22 @@ def get_student_summary(student_uid: str):
 def get_classrooms():
     database = get_db()
     return list(database.classrooms.find({}, {"_id": 0}))
+
+
+@app.post("/classrooms")
+def create_or_get_classroom(req: CreateClassroomRequest):
+    database = get_db()
+    cleaned = req.roomName.strip()
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Room name cannot be empty.")
+    room = ensure_classroom_exists(
+        database,
+        cleaned,
+        latitude=req.latitude,
+        longitude=req.longitude,
+        radius_meters=req.radiusMeters,
+    )
+    return room
 
 
 @app.put("/classrooms/{room_id}")

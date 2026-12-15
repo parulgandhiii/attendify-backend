@@ -3,3 +3,5 @@ uvicorn>=0.34.0
 pymongo>=4.10.0
 pydantic>=2.11.0
 python-dotenv>=1.0.1
+certifi>=2024.12.14
+tzdata>=2024.1
