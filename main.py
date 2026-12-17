@@ -259,6 +259,12 @@ def register(req: RegisterRequest):
         raise HTTPException(status_code=400, detail=pwd_error)
     if role not in ("STUDENT", "FACULTY"):
         raise HTTPException(status_code=400, detail="Role must be STUDENT or FACULTY.")
+    if role == "STUDENT":
+        if not uid.startswith("1117") or len(uid) != 12 or not uid.isdigit():
+            raise HTTPException(
+                status_code=400,
+                detail="Student UID must be 12 digits and start with 1117.",
+            )
 
     if database.users.find_one({"uid": uid}):
         raise HTTPException(status_code=409, detail=f"ID '{uid}' is already registered. Please Sign In.")
@@ -283,7 +289,7 @@ def login(req: LoginRequest):
     uid = req.uid.strip().upper()
     user_doc = database.users.find_one({"uid": uid})
     if not user_doc:
-        raise HTTPException(status_code=404, detail=f"Account '{uid}' not found. Please Create Password first.")
+        raise HTTPException(status_code=404, detail=f"Account '{uid}' not found. Please Register Here first.")
 
     if req.role and user_doc["role"] != req.role.upper():
         raise HTTPException(status_code=403, detail=f"ID '{uid}' belongs to a {user_doc['role']} account.")
